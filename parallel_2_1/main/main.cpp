@@ -8,30 +8,115 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include <string.h>
+//=========================================================================================================
+#include "nvs_flash.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "esp_now.h"
+#include "esp_mac.h"
+#include "esp_log.h"
+#include "esp_err.h"
+
+static const char *TAG = "ESPNOW_RX";
+static int8_t message[5408];
+static int8_t msg_buffer[5408];
+static uint8_t send_message[800];
+static uint8_t pckt[201]; 
+static volatile bool frame_ready = false;
+#define ESPNOW_CHANNEL 1
+
+// Packet layout: [packet_index][169 payload bytes]
+#define PKT_PAYLOAD   169
+#define PKT_HEADER    1
+#define PKTS_PER_FRAME 32
+
+static uint32_t rx_mask = 0; 
+
+static uint8_t receiver_mac[ESP_NOW_ETH_ALEN] = {
+    //80:B5:4E:C1:19:D4
+    0x80, 0xB5, 0x4E, 0xC1, 0x19, 0xD4
+};
+
+static volatile bool send_done = false;
+static volatile esp_now_send_status_t last_status =
+    ESP_NOW_SEND_FAIL;
+
+static void espnow_send_cb(
+    const esp_now_send_info_t *tx_info,
+    esp_now_send_status_t status)
+{
+    last_status = status;
+    send_done = true;
+}
+
+static void espnow_recv_cb(
+    const esp_now_recv_info_t *recv_info,
+    const uint8_t *data,
+    int len)
+{
+    if (recv_info == NULL || data == NULL || len <= 0) {
+        return;
+    }
+
+    if (len != PKT_HEADER + PKT_PAYLOAD) {
+        return;
+    }
+
+    uint8_t idx = data[0];
+    if (idx >= PKTS_PER_FRAME) {
+        return;
+    }
+
+    if (idx == 0) rx_mask = 0; //mask clear at the beginig of the transmission of packet 0. this use when previous transmission failed on middle.
+
+    memcpy(message + idx * PKT_PAYLOAD, data + PKT_HEADER, PKT_PAYLOAD);
+    rx_mask |= (1u << idx);
+
+    if (rx_mask == 0xFFFFFFFFu) {   // all 32 packets received
+        // Drop this frame if the main loop hasn't consumed the last one.
+        if (!frame_ready) {
+            memcpy(msg_buffer, message, sizeof(msg_buffer));
+            frame_ready = true;
+        }
+        rx_mask = 0;
+    }
+}
+
+
+static void wifi_init(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_ERROR_CHECK(
+        esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE)
+    );
+}
+//=========================================================================================================
+
+
 //#include "tensorflow/lite/version.h"
-#define UART_PORT UART_NUM_0
 constexpr int tensor_arena_size = 100 * 1024;
 uint8_t tensor_arena[tensor_arena_size];
 
 tflite::MicroInterpreter* interpreter;
 TfLiteTensor* input;
 TfLiteTensor* output;
-u_int8_t in_array[5408];
+
 u_int8_t label = 0;   
 u_int8_t max = 0;   
 
 
 extern "C" void app_main(void) {
-    //Serial.begin(115200);
-    uart_config_t uart_config = {
-        .baud_rate = 115200,
-        .data_bits = UART_DATA_8_BITS,
-        .parity    = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE
-    };
-    uart_driver_install(UART_PORT, 5408, 0, 0, NULL, 0);
-    uart_param_config(UART_PORT, &uart_config);
+                                                                                                                                            
 
     
 
@@ -74,38 +159,126 @@ resolver.AddRelu();
     output = interpreter->output(0);
 
     //printf("Model loaded!\n");
+    
+        esp_err_t ret = nvs_flash_init();
 
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
+        ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+
+    ESP_ERROR_CHECK(ret);
+
+    wifi_init();
+
+    uint8_t mac[6];
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+
+    esp_now_peer_info_t peer = {0};
+
+    memcpy(peer.peer_addr, receiver_mac, ESP_NOW_ETH_ALEN);
+    peer.channel = ESPNOW_CHANNEL;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+
+
+    ESP_LOGI(TAG, "Receiver STA MAC: " MACSTR, MAC2STR(mac));
+    ESP_LOGI(TAG, "Wi-Fi channel: %d", ESPNOW_CHANNEL);
+
+    ESP_ERROR_CHECK(esp_now_init());
+    ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb));
+    ESP_ERROR_CHECK(esp_now_register_send_cb(espnow_send_cb));
+
+    ESP_ERROR_CHECK(esp_now_add_peer(&peer));
+
+
+    ESP_LOGI(TAG, "Waiting for ESP-NOW messages...");
 
          while(1) {
-            int len = uart_read_bytes(UART_PORT, in_array, 5408, 1000 / portTICK_PERIOD_MS);
-            if (len > 0)
-            {
+           
+
+         if(frame_ready){
+            //ESP_LOG_BUFFER_HEX(TAG, msg_buffer, sizeof(msg_buffer));
+            //========================================================================================================
+            
+            
                 //printf("Bytes Received -> %d\n", len);
                   
-               /* for (int i = 0; i < 784; i++) {
-                     input->data.int8[i] = (int8_t)((int)in_array[i] - 128);
-                }*/
-                memcpy(input->data.int8, in_array, input->bytes);
-
+               
+                memcpy(input->data.int8, msg_buffer, 5408);
                 
-                  if (interpreter->Invoke() != kTfLiteOk) {
+                if (interpreter->Invoke() != kTfLiteOk) {
                       //printf("Invoke failed!\n");
-                      return;
-                  }
+                    return;
+                }
+                memcpy(send_message,output->data.int8, 800);
+                frame_ready = false;
 
-                  
-                  
-                     uart_write_bytes(
-                        UART_PORT,
-                        (const char *)output->data.int8,
-                        output->bytes
+                //====================================================================================================
+
+                int offset = 0;
+                int pckt_count = 0;
+                
+                while (1)
+                {
+                    
+                    if(pckt_count >= 4){
+                        break;
+                    }
+                    send_done = false;
+                    pckt[0] = (uint8_t)pckt_count;
+                    memcpy(pckt + 1,send_message + offset, 200);
+                    esp_err_t err = esp_now_send(
+                        receiver_mac,
+                        pckt,
+                        201
                     );
-                
-                //printf("\n");
-                  vTaskDelay(10/portTICK_PERIOD_MS);
-                  
-                
-            }
 
-        }   
+                    
+
+                    if (err == ESP_OK) {
+                    // Wait for the MAC-layer send callback.
+                    int wait_ms = 0;
+
+                    while (!send_done && wait_ms < 500) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        wait_ms += 10;
+                    }
+
+                    if (!send_done) {
+                        ESP_LOGW(TAG, "Send callback timed out");
+                        
+                    } else if (last_status == ESP_NOW_SEND_SUCCESS) {
+                        offset += 200;
+                        pckt_count += 1;
+                       
+                        ESP_LOGI(TAG, "Send succeeded %d",pckt_count);
+                    } else {
+                        ESP_LOGW(TAG, "Send failed");                 
+                        vTaskDelay(pdMS_TO_TICKS(10));
+
+                    }
+                    } else {
+                        ESP_LOGE(TAG, "esp_now_send: %s",
+                                esp_err_to_name(err));
+                         vTaskDelay(pdMS_TO_TICKS(10));
+
+                    }
+
+
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+
+                        //====================================================================================================
+                        //printf("\n");
+                        
+                        
+                    
+                
+                }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            //========================================================================================================
+
+    } 
 }
