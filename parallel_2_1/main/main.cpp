@@ -18,6 +18,48 @@
 #include "esp_log.h"
 #include "esp_err.h"
 
+//##################################################################################
+#include "led_strip.h"
+
+#define LED_GPIO 48   // 38 on v1.0 boards
+
+static led_strip_handle_t led;
+
+static void led_init(void)
+{
+    led_strip_config_t cfg = {};
+    cfg.strip_gpio_num = LED_GPIO;
+    cfg.max_leds = 1;
+
+    led_strip_rmt_config_t rmt = {};
+    rmt.resolution_hz = 10 * 1000 * 1000;
+
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&cfg, &rmt, &led));
+    led_strip_clear(led);
+}
+
+static const uint8_t colors[10][3] = {   // R, G, B (keep values low, the LED is bright)
+    {16,  0,  0},  // 0 red
+    { 0, 16,  0},  // 1 green
+    { 0,  0, 16},  // 2 blue
+    {16, 16,  0},  // 3 yellow
+    { 0, 16, 16},  // 4 cyan
+    {16,  0, 16},  // 5 magenta
+    {16,  6,  0},  // 6 orange
+    {10,  0, 16},  // 7 purple
+    { 8, 16,  8},  // 8 light green
+    {16, 16, 16},  // 9 white
+};
+
+static void show_result(int r)
+{
+    if (r < 0 || r > 9) { led_strip_clear(led); return; }
+    led_strip_set_pixel(led, 0, colors[r][0], colors[r][1], colors[r][2]);
+    led_strip_refresh(led);
+}
+
+//##################################################################################
+
 static const char *TAG = "ESPNOW_RX";
 static int8_t message[5408];
 static int8_t msg_buffer[5408];
@@ -33,7 +75,15 @@ static volatile bool frame_ready = false;
 
 static uint32_t rx_mask = 0; 
 
+static volatile bool final_result_received = false;
+static volatile int8_t final_result = -1;
+
 static uint8_t receiver_mac[ESP_NOW_ETH_ALEN] = {
+    //80:B5:4E:C1:19:D4
+    0x80, 0xB5, 0x4E, 0xC1, 0x19, 0xD4
+};
+
+static uint8_t boradcast_mac[ESP_NOW_ETH_ALEN] = {
     //80:B5:4E:C1:19:D4
     0x80, 0xB5, 0x4E, 0xC1, 0x19, 0xD4
 };
@@ -56,30 +106,35 @@ static void espnow_recv_cb(
     int len)
 {
     if (recv_info == NULL || data == NULL || len <= 0) {
-        return;
+            return;
     }
-
-    if (len != PKT_HEADER + PKT_PAYLOAD) {
-        return;
-    }
-
-    uint8_t idx = data[0];
-    if (idx >= PKTS_PER_FRAME) {
-        return;
-    }
-
-    if (idx == 0) rx_mask = 0; //mask clear at the beginig of the transmission of packet 0. this use when previous transmission failed on middle.
-
-    memcpy(message + idx * PKT_PAYLOAD, data + PKT_HEADER, PKT_PAYLOAD);
-    rx_mask |= (1u << idx);
-
-    if (rx_mask == 0xFFFFFFFFu) {   // all 32 packets received
-        // Drop this frame if the main loop hasn't consumed the last one.
-        if (!frame_ready) {
-            memcpy(msg_buffer, message, sizeof(msg_buffer));
-            frame_ready = true;
+    if(memcmp(recv_info->src_addr, boradcast_mac, 6) == 0){
+        final_result = data[0];
+        final_result_received = true;
+    }else{
+        
+        if (len != PKT_HEADER + PKT_PAYLOAD) {
+            return;
         }
-        rx_mask = 0;
+
+        uint8_t idx = data[0];
+        if (idx >= PKTS_PER_FRAME) {
+            return;
+        }
+
+        if (idx == 0) rx_mask = 0; //mask clear at the beginig of the transmission of packet 0. this use when previous transmission failed on middle.
+
+        memcpy(message + idx * PKT_PAYLOAD, data + PKT_HEADER, PKT_PAYLOAD);
+        rx_mask |= (1u << idx);
+
+        if (rx_mask == 0xFFFFFFFFu) {   // all 32 packets received
+            // Drop this frame if the main loop hasn't consumed the last one.
+            if (!frame_ready) {
+                memcpy(msg_buffer, message, sizeof(msg_buffer));
+                frame_ready = true;
+            }
+            rx_mask = 0;
+        }
     }
 }
 
@@ -130,15 +185,15 @@ extern "C" void app_main(void) {
     // Resolver (can optimize later)
     tflite::MicroMutableOpResolver<10> resolver;
 
-resolver.AddConv2D();
-resolver.AddDepthwiseConv2D();
-resolver.AddFullyConnected();
-resolver.AddSoftmax();
-resolver.AddReshape();
-resolver.AddQuantize();
-resolver.AddMaxPool2D();
-resolver.AddLogistic();
-resolver.AddRelu();
+    resolver.AddConv2D();
+    resolver.AddDepthwiseConv2D();
+    resolver.AddFullyConnected();
+    resolver.AddSoftmax();
+    resolver.AddReshape();
+    resolver.AddQuantize();
+    resolver.AddMaxPool2D();
+    resolver.AddLogistic();
+    resolver.AddRelu();
 
     // Create interpreter
     static tflite::MicroInterpreter static_interpreter(
@@ -171,7 +226,8 @@ resolver.AddRelu();
     ESP_ERROR_CHECK(ret);
 
     wifi_init();
-
+    led_init();
+    
     uint8_t mac[6];
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
 
@@ -197,7 +253,7 @@ resolver.AddRelu();
 
          while(1) {
            
-
+         int wait = 0;
          if(frame_ready){
             //ESP_LOG_BUFFER_HEX(TAG, msg_buffer, sizeof(msg_buffer));
             //========================================================================================================
@@ -219,7 +275,8 @@ resolver.AddRelu();
 
                 int offset = 0;
                 int pckt_count = 0;
-                
+                final_result = -1;
+                final_result_received = false;
                 while (1)
                 {
                     
@@ -270,6 +327,30 @@ resolver.AddRelu();
                 }
                 vTaskDelay(pdMS_TO_TICKS(100));
 
+                while(1){
+                    if(final_result_received){
+                        if((final_result > -1) && (final_result < 10)){
+                            //Final Action
+                            show_result(final_result);
+
+                            final_result = -1;
+                            final_result_received = false;
+                            break;
+                        }else{
+                            final_result = -1;
+                            final_result_received = false;
+                            break;
+                        }
+                    }
+                    if(wait > 10000)
+                    {
+                        final_result = -1;
+                        final_result_received = false;
+                        break;
+                    }
+                    wait += 10;
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
                         //====================================================================================================
                         //printf("\n");
                         

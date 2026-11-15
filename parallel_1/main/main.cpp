@@ -15,6 +15,50 @@
 #include "esp_now.h"
 #include "esp_log.h"
 #include "esp_err.h"
+
+//##################################################################################
+#include "led_strip.h"
+
+#define LED_GPIO 48   // 38 on v1.0 boards
+
+static led_strip_handle_t led;
+
+static void led_init(void)
+{
+    led_strip_config_t cfg = {};
+    cfg.strip_gpio_num = LED_GPIO;
+    cfg.max_leds = 1;
+
+    led_strip_rmt_config_t rmt = {};
+    rmt.resolution_hz = 10 * 1000 * 1000;
+
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&cfg, &rmt, &led));
+    led_strip_clear(led);
+}
+
+static const uint8_t colors[10][3] = {   // R, G, B (keep values low, the LED is bright)
+    {16,  0,  0},  // 0 red
+    { 0, 16,  0},  // 1 green
+    { 0,  0, 16},  // 2 blue
+    {16, 16,  0},  // 3 yellow
+    { 0, 16, 16},  // 4 cyan
+    {16,  0, 16},  // 5 magenta
+    {16,  6,  0},  // 6 orange
+    {10,  0, 16},  // 7 purple
+    { 8, 16,  8},  // 8 light green
+    {16, 16, 16},  // 9 white
+};
+
+static void show_result(int r)
+{
+    if (r < 0 || r > 9) { led_strip_clear(led); return; }
+    led_strip_set_pixel(led, 0, colors[r][0], colors[r][1], colors[r][2]);
+    led_strip_refresh(led);
+}
+
+//##################################################################################
+
+
 //#include "tensorflow/lite/version.h"
 #define UART_PORT UART_NUM_0
 constexpr int tensor_arena_size = 100 * 1024;
@@ -25,12 +69,20 @@ static int8_t message[5408];
 static uint8_t pckt[170]; 
 #define ESPNOW_CHANNEL 1
 
+static  volatile bool final_result_received = false;
+static int8_t final_result = -1;
+
 static uint8_t receiver_mac[ESP_NOW_ETH_ALEN] = {
     0x80, 0xB5, 0x4E, 0xC1, 0x1A, 0xAC
 };
 
 static uint8_t receiver_mac_2[ESP_NOW_ETH_ALEN] = {
     0x98, 0xC3, 0x77, 0xB5, 0xDD, 0xD8
+};
+
+static uint8_t boradcast_mac[ESP_NOW_ETH_ALEN] = {
+    //80:B5:4E:C1:19:D4
+    0x80, 0xB5, 0x4E, 0xC1, 0x19, 0xD4
 };
 
 static const char *TAG = "ESPNOW_TX";
@@ -46,6 +98,19 @@ static void espnow_send_cb(
     send_done = true;
 }
 
+static void espnow_recv_cb(
+    const esp_now_recv_info_t *recv_info,
+    const uint8_t *data,
+    int len)
+{
+    if (recv_info == NULL || data == NULL || len <= 0) {
+            return;
+    }
+    if(memcmp(recv_info->src_addr, boradcast_mac, 6) == 0){   
+        final_result = data[0];
+        final_result_received = true;
+    }
+}
 static void wifi_init(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
@@ -74,7 +139,7 @@ u_int8_t max = 0;
 
 extern "C" void app_main(void){
 
-        esp_err_t ret = nvs_flash_init();
+    esp_err_t ret = nvs_flash_init();
 
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -85,8 +150,10 @@ extern "C" void app_main(void){
     ESP_ERROR_CHECK(ret);
 
     wifi_init();
-
+    led_init();
+    
     ESP_ERROR_CHECK(esp_now_init());
+    ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb));
     ESP_ERROR_CHECK(esp_now_register_send_cb(espnow_send_cb));
 
     esp_now_peer_info_t peer = {0};
@@ -95,9 +162,7 @@ extern "C" void app_main(void){
     peer.channel = ESPNOW_CHANNEL;
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = false;
-
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
-
     memcpy(peer.peer_addr, receiver_mac_2, ESP_NOW_ETH_ALEN);
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
    
@@ -127,15 +192,15 @@ extern "C" void app_main(void){
     // Resolver (can optimize later)
     tflite::MicroMutableOpResolver<10> resolver;
 
-resolver.AddConv2D();
-resolver.AddDepthwiseConv2D();
-resolver.AddFullyConnected();
-resolver.AddSoftmax();
-resolver.AddReshape();
-resolver.AddQuantize();
-resolver.AddMaxPool2D();
-resolver.AddLogistic();
-resolver.AddRelu();
+    resolver.AddConv2D();
+    resolver.AddDepthwiseConv2D();
+    resolver.AddFullyConnected();
+    resolver.AddSoftmax();
+    resolver.AddReshape();
+    resolver.AddQuantize();
+    resolver.AddMaxPool2D();
+    resolver.AddLogistic();
+    resolver.AddRelu();
 
     // Create interpreter
     static tflite::MicroInterpreter static_interpreter(
@@ -159,11 +224,10 @@ resolver.AddRelu();
 
 
          while(1) {
+            int wait = 0;
             int len = uart_read_bytes(UART_PORT, in_array, 784, 200 / portTICK_PERIOD_MS);
             if (len > 0)
-            {
-                               //printf("Bytes Received -> %d\n", len);
-                  
+            {                  
                 for (int i = 0; i < 784; i++) {
                      input->data.int8[i] = (int8_t)((int)in_array[i] - 128);
                 }
@@ -189,6 +253,8 @@ resolver.AddRelu();
                   
                     int offset = 0;
                     int pckt_count = 0;
+                    final_result = -1;
+                    final_result_received = false;
                     while (1)
                     {
                         if(pckt_count >= 32){
@@ -281,6 +347,33 @@ resolver.AddRelu();
 
 
                     }
+                    while(1){
+                        if(final_result_received){
+                            if((final_result > -1) && (final_result < 10)){
+                                //Final Action
+                                show_result(final_result);
+
+                                final_result = -1;
+                                final_result_received = false;
+                                break;
+                            }else{
+                                final_result = -1;
+                                final_result_received = false;
+                                break;
+                            }
+                        }
+                        if(wait > 10000)
+                        {
+                            final_result = -1;
+                            final_result_received = false;
+                            break;
+                        }
+                        wait += 10;
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                    }
+
+                    
+
                   
                 
             }
